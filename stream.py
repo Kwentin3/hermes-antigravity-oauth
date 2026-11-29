@@ -16,11 +16,11 @@ from typing import Any, Iterator, NamedTuple
 
 try:
     from .process import _check_early_quota_error
-    from .prompt import _longest_tool_call_prefix_match, _parse_tool_block
+    from .prompt import _json_tool_block_span, _longest_tool_call_prefix_match, _parse_tool_block
     from . import native_tools as _native_tools
 except ImportError:
     from process import _check_early_quota_error
-    from prompt import _longest_tool_call_prefix_match, _parse_tool_block
+    from prompt import _json_tool_block_span, _longest_tool_call_prefix_match, _parse_tool_block
     import native_tools as _native_tools
 
 logger = logging.getLogger(__name__)
@@ -732,9 +732,9 @@ class AntigravityStream(Iterator[Any]):
                             text_buffer += text_delta
                             while text_buffer:
                                 if in_tool_call:
-                                    end_idx = text_buffer.find("</tool_call>")
-                                    if end_idx != -1:
-                                        full_end = end_idx + len("</tool_call>")
+                                    span = _json_tool_block_span(text_buffer)
+                                    if span is not None:
+                                        full_end = span[2]
                                         block = text_buffer[:full_end]
                                         text_buffer = text_buffer[full_end:]
                                         in_tool_call = False

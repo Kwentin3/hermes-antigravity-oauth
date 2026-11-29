@@ -1400,6 +1400,67 @@ class AntigravityPluginTests(unittest.TestCase):
             self.assertIsNotNone(completion.choices[0].message.tool_calls)
             self.assertEqual(completion.choices[0].finish_reason, 'length')
 
+    def test_json_envelope_framing_preserves_argument_text(self):
+        for markdown in (
+            '# Review\nNo demonstrated defect.',
+            '# Review\nThe literal `</tool_call>` is argument data.',
+            '# Review\nExample: `<tool_call>{...}</tool_call>`.\nQuotes: "x", slash: \\, Unicode: \u0414.',
+        ):
+            arguments = json.dumps({'calls': [{'name': 'dual_review_submit',
+                                              'arguments': {'markdown': markdown, 'final': True}}]}, ensure_ascii=False)
+            block = '<tool_call>' + json.dumps({'function': {'name': 'tool_call', 'arguments': arguments}}) + '</tool_call>'
+            cut = block.find('</tool_call>') + len('</tool')
+            for fragmented in (False, True):
+                deltas = [block[:5], block[5:cut], block[cut:-5], block[-5:]] if fragmented else [block]
+                for streaming in (False, True):
+                    with self.subTest(markdown=markdown, fragmented=fragmented, streaming=streaming), tempfile.TemporaryDirectory() as directory:
+                        client = AntigravityClient(cwd=directory)
+                        try:
+                            self.assertTrue(client._worker_lock.acquire(blocking=False))
+                            events = [json.dumps({'event': 'step_update', 'step_update': {'text_delta': text}}) for text in deltas]
+                            events.append(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS'}}))
+                            proc = self._scripted_proc(events, alive=False)
+                            with patch('subprocess.Popen', return_value=proc):
+                                response = client.chat.completions.create(
+                                    model='gemini-4-argon-medium', messages=[{'role': 'user', 'content': 'Review fixture.'}],
+                                    tools=[{'type': 'function', 'function': {'name': 'tool_call', 'parameters': {'type': 'object'}}}],
+                                    stream=streaming, timeout=30.0,
+                                )
+                                if streaming:
+                                    chunks = list(response)
+                                    calls = [call for chunk in chunks for choice in chunk.choices for call in (choice.delta.tool_calls or [])]
+                                    content = ''.join(choice.delta.content or '' for chunk in chunks for choice in chunk.choices)
+                                    finish = [choice.finish_reason for chunk in chunks for choice in chunk.choices if choice.finish_reason][-1]
+                                else:
+                                    calls = response.choices[0].message.tool_calls
+                                    content = response.choices[0].message.content
+                                    finish = response.choices[0].finish_reason
+                            self.assertEqual(finish, 'tool_calls')
+                            self.assertFalse(content)
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(calls[0].function.arguments, arguments)
+                            self.assertEqual(json.loads(calls[0].function.arguments)['calls'][0]['arguments'],
+                                             {'markdown': markdown, 'final': True})
+                        finally:
+                            if client._worker_lock.locked():
+                                client._worker_lock.release()
+                            client.close()
+
+    def test_json_envelope_parser_keeps_native_and_fallback_forms(self):
+        from prompt import _parse_tool_block
+        arguments = {'markdown': '<tool_call>{...}</tool_call>', 'final': True}
+        block = '<tool_call>\n' + json.dumps({'function': {'name': 'dual_review_submit', 'arguments': arguments}}) + '\n</tool_call>'
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), patch.dict(sys.modules, {'agent.acp_openai_bridge': None} if fallback else {}):
+                calls, content = _parse_tool_block(block if fallback else block + block)
+                self.assertFalse(content)
+                # The pre-existing standalone fallback supports one block.
+                expected = 1 if fallback else 2
+                self.assertEqual(len(calls), expected)
+                self.assertEqual(json.loads(calls[0].function.arguments), arguments)
+        for invalid in ('<tool_call>{"function":', '<tool_call>{not JSON}</tool_call>'):
+            self.assertFalse(_parse_tool_block(invalid)[0])
+
     def test_output_limit_detection_matches_agy_sentences_only(self):
         for text in (
             "Your previous response was cut off because it exceeded the output token limit",
