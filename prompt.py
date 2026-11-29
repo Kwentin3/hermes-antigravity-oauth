@@ -258,8 +258,43 @@ def _longest_tool_call_prefix_match(text: str) -> int:
     return 0
 
 
+def _json_tool_block_span(text: str, start: int = 0) -> tuple[int, int, int | None] | None:
+    """Find a complete JSON body and its optional external wrapper end."""
+    opening = re.match(r"<tool_call>\s*", text[start:])
+    if opening is None:
+        return None
+    body_start = start + opening.end()
+    try:
+        value, body_end = json.JSONDecoder().raw_decode(text, body_start)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    closing = re.match(r"\s*</tool_call>", text[body_end:])
+    return body_start, body_end, body_end + closing.end() if closing else None
+
+
+def _escape_tool_block_delimiters(block: str) -> str:
+    # The shared native extractor uses a regex envelope. Escape '<' only in
+    # complete JSON bodies before handing them over; json.loads restores the
+    # original string values, including the exact function.arguments string.
+    parts = []
+    cursor = search = 0
+    while (start := block.find("<tool_call>", search)) != -1:
+        span = _json_tool_block_span(block, start)
+        if span is None or span[2] is None:
+            search = start + len("<tool_call>")
+            continue
+        body_start, body_end, search = span
+        parts.extend((block[cursor:body_start], block[body_start:body_end].replace("<", r"\u003c")))
+        cursor = body_end
+    parts.append(block[cursor:])
+    return "".join(parts)
+
+
 def _parse_tool_block(block: str) -> tuple[list[Any], str]:
     """Parse tool call blocks, returning (tool_call_deltas, cleaned_text)."""
+    block = _escape_tool_block_delimiters(block)
     calls = []
     cleaned_text = ""
     try:
