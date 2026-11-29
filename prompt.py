@@ -258,8 +258,8 @@ def _longest_tool_call_prefix_match(text: str) -> int:
     return 0
 
 
-def _json_tool_block_span(text: str, start: int = 0) -> tuple[int, int, int] | None:
-    """Find a complete envelope; delimiter text inside JSON strings is data."""
+def _json_tool_block_span(text: str, start: int = 0) -> tuple[int, int, int | None] | None:
+    """Find a complete JSON body and its optional external wrapper end."""
     opening = re.match(r"<tool_call>\s*", text[start:])
     if opening is None:
         return None
@@ -268,10 +268,10 @@ def _json_tool_block_span(text: str, start: int = 0) -> tuple[int, int, int] | N
         value, body_end = json.JSONDecoder().raw_decode(text, body_start)
     except ValueError:
         return None
-    closing = re.match(r"\s*</tool_call>", text[body_end:])
-    if not isinstance(value, dict) or closing is None:
+    if not isinstance(value, dict):
         return None
-    return body_start, body_end, body_end + closing.end()
+    closing = re.match(r"\s*</tool_call>", text[body_end:])
+    return body_start, body_end, body_end + closing.end() if closing else None
 
 
 def _escape_tool_block_delimiters(block: str) -> str:
@@ -282,7 +282,7 @@ def _escape_tool_block_delimiters(block: str) -> str:
     cursor = search = 0
     while (start := block.find("<tool_call>", search)) != -1:
         span = _json_tool_block_span(block, start)
-        if span is None:
+        if span is None or span[2] is None:
             search = start + len("<tool_call>")
             continue
         body_start, body_end, search = span

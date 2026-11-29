@@ -610,6 +610,61 @@ class AntigravityStream(Iterator[Any]):
         output_truncated = False
         start_time = time.monotonic()
 
+        def _drain_text_buffer(*, eof: bool = False) -> Iterator[Any]:
+            nonlocal text_buffer, in_tool_call, has_tool_calls, has_content
+            while text_buffer:
+                if in_tool_call:
+                    span = _json_tool_block_span(text_buffer)
+                    if span is not None:
+                        if span[2] is None:
+                            # A complete body with no wrapper end stays whole
+                            # for the existing native fallback below.
+                            break
+                        full_end = span[2]
+                    elif eof:
+                        # No later chunk can complete this JSON at EOF. Let the
+                        # existing parser reject a closed invalid frame, then
+                        # drain subsequent prose/calls in their original order.
+                        end_idx = text_buffer.find("</tool_call>")
+                        if end_idx == -1:
+                            break
+                        full_end = end_idx + len("</tool_call>")
+                    else:
+                        break
+                    block = text_buffer[:full_end]
+                    text_buffer = text_buffer[full_end:]
+                    in_tool_call = False
+                    parsed_calls, extra_text = _parse_tool_block(block)
+                    if parsed_calls:
+                        has_tool_calls = True
+                        for call_delta in parsed_calls:
+                            yield self._make_chunk(tool_calls=[call_delta])
+                    if extra_text and not has_tool_calls:
+                        has_content = True
+                        yield self._make_chunk(content=extra_text)
+                else:
+                    idx = text_buffer.find("<tool_call")
+                    if idx != -1:
+                        if idx > 0 and not has_tool_calls:
+                            safe_text = text_buffer[:idx]
+                            has_content = True
+                            yield self._make_chunk(content=safe_text)
+                        text_buffer = text_buffer[idx:]
+                        in_tool_call = True
+                    else:
+                        k = _longest_tool_call_prefix_match(text_buffer)
+                        if k > 0:
+                            safe_text = text_buffer[:-k]
+                            if safe_text and not has_tool_calls:
+                                has_content = True
+                                yield self._make_chunk(content=safe_text)
+                            text_buffer = text_buffer[-k:]
+                            break
+                        if not has_tool_calls:
+                            has_content = True
+                            yield self._make_chunk(content=text_buffer)
+                        text_buffer = ""
+
         gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
         watchdog_stop = threading.Event()
         watchdog_thread: threading.Thread | None = None
@@ -730,47 +785,7 @@ class AntigravityStream(Iterator[Any]):
                             yield self._make_chunk(content=text_delta)
                         else:
                             text_buffer += text_delta
-                            while text_buffer:
-                                if in_tool_call:
-                                    span = _json_tool_block_span(text_buffer)
-                                    if span is not None:
-                                        full_end = span[2]
-                                        block = text_buffer[:full_end]
-                                        text_buffer = text_buffer[full_end:]
-                                        in_tool_call = False
-                                        parsed_calls, extra_text = _parse_tool_block(block)
-                                        if parsed_calls:
-                                            has_tool_calls = True
-                                            for call_delta in parsed_calls:
-                                                yield self._make_chunk(tool_calls=[call_delta])
-                                        if extra_text and not has_tool_calls:
-                                            has_content = True
-                                            yield self._make_chunk(content=extra_text)
-                                    else:
-                                        break
-                                else:
-                                    idx = text_buffer.find("<tool_call")
-                                    if idx != -1:
-                                        if idx > 0 and not has_tool_calls:
-                                            safe_text = text_buffer[:idx]
-                                            has_content = True
-                                            yield self._make_chunk(content=safe_text)
-                                        text_buffer = text_buffer[idx:]
-                                        in_tool_call = True
-                                    else:
-                                        k = _longest_tool_call_prefix_match(text_buffer)
-                                        if k > 0:
-                                            safe_text = text_buffer[:-k]
-                                            if safe_text and not has_tool_calls:
-                                                has_content = True
-                                                yield self._make_chunk(content=safe_text)
-                                            text_buffer = text_buffer[-k:]
-                                            break
-                                        else:
-                                            if not has_tool_calls:
-                                                has_content = True
-                                                yield self._make_chunk(content=text_buffer)
-                                            text_buffer = ""
+                            yield from _drain_text_buffer()
 
                 elif event_type == "result":
                     res = event.get("result", {})
@@ -824,6 +839,8 @@ class AntigravityStream(Iterator[Any]):
 
             self._stop_optional_readers()
             self._join_stdout_reader()
+            if in_tool_call and not has_tool_calls:
+                yield from _drain_text_buffer(eof=True)
             if text_buffer and not has_tool_calls:
                 if self.has_tools or "<tool_call>" in text_buffer:
                     parsed_calls, extra_text = _parse_tool_block(text_buffer)

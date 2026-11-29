@@ -1461,6 +1461,69 @@ class AntigravityPluginTests(unittest.TestCase):
         for invalid in ('<tool_call>{"function":', '<tool_call>{not JSON}</tool_call>'):
             self.assertFalse(_parse_tool_block(invalid)[0])
 
+    def test_eof_drain_preserves_prose_before_late_tool_call(self):
+        block = '<tool_call>' + json.dumps({
+            'id': 'demo', 'type': 'function',
+            'function': {'name': 'check', 'arguments': '{}'},
+        }) + '</tool_call>'
+        deltas = ['Intro ', '<tool_call>{not JSON}</tool_call>', ' still prose', block, ' ignored suffix']
+        with tempfile.TemporaryDirectory() as directory:
+            client = AntigravityClient(cwd=directory)
+            try:
+                self.assertTrue(client._worker_lock.acquire(blocking=False))
+                events = [json.dumps({'event': 'step_update', 'step_update': {'text_delta': text}}) for text in deltas]
+                events.append(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS'}}))
+                proc = self._scripted_proc(events, alive=False)
+                with patch('subprocess.Popen', return_value=proc):
+                    chunks = list(client.chat.completions.create(
+                        model='gemini-4-argon-medium', messages=[{'role': 'user', 'content': 'Offline parser fixture'}],
+                        tools=[{'type': 'function', 'function': {'name': 'check', 'parameters': {'type': 'object'}}}],
+                        stream=True, timeout=30.0,
+                    ))
+                ordered = []
+                for chunk in chunks:
+                    for choice in chunk.choices:
+                        if choice.delta.content is not None:
+                            ordered.append(('content', choice.delta.content))
+                        for call in choice.delta.tool_calls or []:
+                            ordered.append(('call', call.function.name, call.function.arguments))
+                self.assertEqual(ordered, [('content', 'Intro '), ('content', ' still prose'), ('call', 'check', '{}')])
+                self.assertEqual([choice.finish_reason for chunk in chunks for choice in chunk.choices if choice.finish_reason], ['tool_calls'])
+            finally:
+                if client._worker_lock.locked():
+                    client._worker_lock.release()
+                client.close()
+
+    def test_eof_drain_keeps_complete_body_for_native_fallback(self):
+        arguments = json.dumps({'markdown': 'literal </tool_call>'})
+        block = '<tool_call>' + json.dumps({
+            'id': 'demo', 'type': 'function',
+            'function': {'name': 'check', 'arguments': arguments},
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            client = AntigravityClient(cwd=directory)
+            try:
+                self.assertTrue(client._worker_lock.acquire(blocking=False))
+                events = [
+                    json.dumps({'event': 'step_update', 'step_update': {'text_delta': block}}),
+                    json.dumps({'event': 'result', 'result': {'status': 'SUCCESS'}}),
+                ]
+                proc = self._scripted_proc(events, alive=False)
+                with patch('subprocess.Popen', return_value=proc):
+                    chunks = list(client.chat.completions.create(
+                        model='gemini-4-argon-medium', messages=[{'role': 'user', 'content': 'Offline parser fixture'}],
+                        tools=[{'type': 'function', 'function': {'name': 'check', 'parameters': {'type': 'object'}}}],
+                        stream=True, timeout=30.0,
+                    ))
+                calls = [call for chunk in chunks for choice in chunk.choices for call in choice.delta.tool_calls or []]
+                self.assertEqual([(call.function.name, call.function.arguments) for call in calls], [('check', arguments)])
+                self.assertFalse([choice.delta.content for chunk in chunks for choice in chunk.choices if choice.delta.content])
+                self.assertEqual([choice.finish_reason for chunk in chunks for choice in chunk.choices if choice.finish_reason], ['tool_calls'])
+            finally:
+                if client._worker_lock.locked():
+                    client._worker_lock.release()
+                client.close()
+
     def test_output_limit_detection_matches_agy_sentences_only(self):
         for text in (
             "Your previous response was cut off because it exceeded the output token limit",
